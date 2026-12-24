@@ -16,10 +16,19 @@
 package io.netty.handler.ssl;
 
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
+import io.netty.util.ReferenceCountUtil;
+import io.netty.util.internal.EmptyArrays;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 
 import javax.net.ssl.SSLException;
+import javax.net.ssl.X509TrustManager;
 import java.io.File;
+import java.security.cert.X509Certificate;
+
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class OpenSslClientContextTest extends SslContextTest  {
 
@@ -32,5 +41,42 @@ public class OpenSslClientContextTest extends SslContextTest  {
     protected SslContext newSslContext(File crtFile, File keyFile, String pass) throws SSLException {
         return new OpenSslClientContext(crtFile, InsecureTrustManagerFactory.INSTANCE, crtFile, keyFile, pass,
                 null, null, IdentityCipherSuiteFilter.INSTANCE, ApplicationProtocolConfig.DISABLED, 0, 0);
+    }
+
+    @Test
+    public void testEndpointIdentificationIsNeverSkippedForNonExtendedTrustManager() throws Exception {
+        // A plain X509TrustManager can not do endpoint identification on its own.
+        final X509TrustManager trustAll = new X509TrustManager() {
+            @Override
+            public void checkClientTrusted(X509Certificate[] chain, String authType) {
+                // NOOP
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] chain, String authType) {
+                // NOOP
+            }
+
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return EmptyArrays.EMPTY_X509_CERTIFICATES;
+            }
+        };
+        final SslContextBuilder builder = SslContextBuilder.forClient()
+                .sslProvider(SslProvider.OPENSSL)
+                .trustManager(trustAll)
+                .endpointIdentificationAlgorithm("HTTPS");
+
+        if (OpenSslX509TrustManagerWrapper.isWrappingSupported()) {
+            // The manager is wrapped into an X509ExtendedTrustManager which performs the endpoint identification.
+            assertTrue(ReferenceCountedOpenSslContext.useExtendedTrustManager(
+                    OpenSslX509TrustManagerWrapper.wrapIfNeeded(trustAll)));
+            ReferenceCountUtil.release(builder.build());
+        } else {
+            // Without wrapping the configured endpoint identification can not be performed, so building the context
+            // must fail instead of silently skipping the hostname verification.
+            SSLException e = assertThrows(SSLException.class, builder::build);
+            assertInstanceOf(UnsupportedOperationException.class, e.getCause());
+        }
     }
 }
