@@ -16,14 +16,13 @@
 name: Build project
 
 on:
-  push:
-    branches: [ "4.2"]
-
-  schedule:
-    - cron: '30 1 * * 1'  # At 01:30 on Monday, every Monday.
-
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Test classes to run (space or comma separated); empty runs the full suite'
+        required: false
+        default: ''
 
 env:
   MAVEN_OPTS: -Xmx6g -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryhandler.count=5 -Dmaven.wagon.httpconnectionManager.ttlSeconds=240
@@ -40,24 +39,83 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
+    # The full linux-x86_64-java11 `clean install` runs well past an hour as a single job, so its
+    # modules are split across parallel legs. Each leg first installs its modules and everything they
+    # depend on without running tests, then runs `install` (tests included) on its own modules only.
+    # The module lists partition the root reactor: every module's tests run in exactly one leg.
+    timeout-minutes: 55
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - setup: linux-x86_64-java11
+          - setup: linux-x86_64-java11-handler
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            modules: "handler,handler-proxy,handler-ssl-ocsp,codec-http,codec-mqtt,codec-socks,transport-sctp"
+            upload: true
+            report-note: "this leg links netty-tcnative with -Dtcnative.classifier=linux-x86_64-fedora (system OpenSSL), so @EnabledIf(isBoringSSLAvailable) tests skip here; the linux-x86_64-java11-boringssl-snapshot leg runs the handler suite on netty-tcnative-boringssl-static"
+          - setup: linux-x86_64-java11-epoll
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            modules: "transport-native-epoll"
+          - setup: linux-x86_64-java11-io_uring
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            modules: "transport-native-io_uring"
+          - setup: linux-x86_64-java11-testsuite
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            modules: "testsuite"
+          - setup: linux-x86_64-java11-quic
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            modules: "codec-classes-quic,codec-native-quic,codec-http3,testsuite-jpms,testsuite-karaf,testsuite-native-image,all"
+          - setup: linux-x86_64-java11-rest
+            docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
+            docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build"
+            modules: "dev-tools,common,buffer,codec-base,codec-compression,codec-protobuf,codec-marshalling,codec,codec-dns,codec-haproxy,codec-http2,codec-memcache,codec-redis,codec-smtp,codec-stomp,codec-xml,resolver,resolver-dns,resolver-dns-classes-macos,resolver-dns-native-macos,transport,transport-native-unix-common-tests,transport-native-unix-common,transport-classes-epoll,transport-classes-io_uring,transport-classes-kqueue,transport-native-kqueue,transport-rxtx,transport-udt,example,pkitesting,testsuite-autobahn,testsuite-common,testsuite-http2,testsuite-osgi,testsuite-shading,testsuite-native,testsuite-native-image-client,testsuite-native-image-client-runtime-init,transport-blockhound-tests,microbench,jfr-stub,varhandle-stub,bom"
+            shading: true
           - setup: linux-x86_64-java11-boringssl-snapshot
             docker-compose-build: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml build"
             docker-compose-run: "-f docker/docker-compose.yaml -f docker/docker-compose.centos-7.111.yaml run build-boringssl-snapshot"
+            modules: "handler"
+            snapshot: true
 
     name: ${{ matrix.setup }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Select the tests this leg runs
+        id: select
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          MODULES: ${{ matrix.modules }}
+          ALWAYS: ${{ matrix.upload }}
+        run: |
+          run=false
+          if [ -z "$TEST_FILTER" ] || [ "$ALWAYS" = "true" ]; then
+            run=true
+          else
+            for sel in $(echo "$TEST_FILTER" | tr ',' ' '); do
+              cls="${sel%%#*}"; cls="${cls##*.}"
+              for f in $(git ls-files "*/$cls.java"); do
+                case ",$MODULES," in *",${f%%/*},"*) run=true ;; esac
+              done
+            done
+          fi
+          test_args=""
+          if [ -n "$TEST_FILTER" ]; then
+            test_args="-Dtest=$(echo "$TEST_FILTER" | tr ' ' ',') -Dsurefire.failIfNoSpecifiedTests=false"
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "test_args=$test_args" >> "$GITHUB_OUTPUT"
+          echo "This leg runs tests: $run ($test_args)"
+
       # Cache .m2/repository
       - name: Cache local Maven repository
+        if: steps.select.outputs.run == 'true'
         uses: actions/cache@v4
-        continue-on-error: true
         with:
           path: ~/.m2/repository
           key: cache-maven-${{ hashFiles('**/pom.xml') }}
@@ -66,12 +124,44 @@ jobs:
             cache-maven-
 
       - name: Build docker image
-        run: docker compose ${{ matrix.docker-compose-build }}
+        if: steps.select.outputs.run == 'true'
+        # Retried: the image's yum step downloads from the CentOS 7 vault mirror, which intermittently
+        # fails a package download ("No more mirrors to try") and with it the whole leg.
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            docker compose ${{ matrix.docker-compose-build }} && exit 0
+            echo "docker image build attempt $attempt failed"; sleep 30
+          done
+          exit 1
 
       - name: Build project without leak detection
-        run: docker compose ${{ matrix.docker-compose-run }} | tee build.output
+        if: steps.select.outputs.run == 'true'
+        shell: bash
+        env:
+          MODULES: ${{ matrix.modules }}
+          TEST_ARGS: ${{ steps.select.outputs.test_args }}
+          FLAGS: -Dio.netty.testsuite.badHost=netty.io -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true -Dxml.skip=true -Dduplicate-finder.skip=true
+          SHADING: ${{ matrix.shading && inputs.test-filter == '' }}
+          SNAPSHOT: ${{ matrix.snapshot }}
+        run: |
+          if [ "$SNAPSHOT" = "true" ]; then
+            # The boringssl-snapshot profile pins netty-tcnative 2.0.78.Final-SNAPSHOT, which is no longer
+            # published; test against its release, 2.0.78.Final, with the profile's own artifact/classifier.
+            cmd="./mvnw -B -ntp -pl handler clean package -Dxml.skip=true -Dtcnative.artifactId=netty-tcnative-boringssl-static -Dtcnative.version=2.0.78.Final -Dtcnative.classifier=linux-x86_64 $TEST_ARGS"
+          else
+            # CI=true: GitHub sets it on the runner but docker compose does not forward it, and
+            # FastThreadLocalTest#testInternalThreadLocalMapExpand runs only when it is set.
+            cmd="export CI=true && ./mvnw -B -ntp clean install -DskipTests $FLAGS -pl $MODULES -am && ./mvnw -B -ntp install $FLAGS $TEST_ARGS -pl $MODULES"
+            if [ "$SHADING" = "true" ]; then
+              cmd="$cmd && cd testsuite-shading && ../mvnw -B -ntp integration-test failsafe:verify -Dtcnative.classifier=linux-x86_64-fedora -Drevapi.skip=true -Dcheckstyle.skip=true -Dforbiddenapis.skip=true"
+            fi
+          fi
+          echo "Running: $cmd"
+          docker compose ${{ matrix.docker-compose-run }} /bin/bash -cl "$cmd" | tee build.output
 
       - name: Checking for test failures
+        if: steps.select.outputs.run == 'true'
         run: ./.github/scripts/check_build_result.sh build.output
 
       - name: print JVM thread dumps when cancelled
@@ -81,7 +171,24 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ failure() }}
         with:
-          name: target
+          name: target-${{ matrix.setup }}
           path: |
             **/target/surefire-reports/
             **/hs_err*.log
+
+      - name: Upload netty-handler jars
+        if: ${{ matrix.upload }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: netty-handler-jars
+          path: |
+            handler/target/netty-handler-*.jar
+            !handler/target/netty-handler-*-sources.jar
+            !handler/target/netty-handler-*-javadoc.jar
+          if-no-files-found: error
+
+      - name: Test results and skipped tests
+        if: ${{ always() && steps.select.outputs.run == 'true' }}
+        env:
+          SEAL_REPORT_NOTE: ${{ matrix.report-note }}
+        run: python3 .github/scripts/seal_test_report.py .

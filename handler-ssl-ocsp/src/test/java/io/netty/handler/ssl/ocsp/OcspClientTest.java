@@ -48,7 +48,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 class OcspClientTest extends AbstractOcspTest {
 
     @ParameterizedTest
-    @ValueSource(strings = {"https://netty.io", "https://apple.com"})
+    // "https://netty.io" removed: its Let's Encrypt certificate no longer carries an OCSP responder URL
+    // (Let's Encrypt ended OCSP in 2025), so querying it fails with "Unable to find OCSP responder URL".
+    @ValueSource(strings = {"https://apple.com"})
     void simpleOcspQueryTest(String urlString) throws IOException, ExecutionException, InterruptedException {
         HttpsURLConnection httpsConnection = null;
         try {

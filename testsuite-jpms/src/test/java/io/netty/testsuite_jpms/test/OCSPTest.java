@@ -33,6 +33,7 @@ import io.netty.handler.ssl.ocsp.OcspResponse;
 import io.netty.handler.ssl.ocsp.OcspServerCertificateValidator;
 import io.netty.handler.ssl.ocsp.OcspValidationEvent;
 import io.netty.handler.ssl.util.InsecureTrustManagerFactory;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.CountDownLatch;
@@ -43,6 +44,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 public class OCSPTest {
 
+    @Disabled("Live-network test: netty.io now serves a Let's Encrypt certificate without an OCSP responder URL (Let's Encrypt ended OCSP in 2025), so the OCSP query against it cannot succeed")
     @Test
     public void testSimpleQueryTest() throws Exception {
         final AtomicBoolean ocspStatus = new AtomicBoolean();
